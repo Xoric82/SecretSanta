@@ -118,6 +118,7 @@ Columns in **bold** were added after the first release (children, then account s
 | `PUT` / `DELETE /api/wishlist/<item>` | owner or parent | Now also allowed for a child's items |
 | `GET /api/wishlist/<id>` | **signed in** | Now also returns `can_manage`, `user.is_child`, `user.parent_display_name` and `user.in_draw` |
 | `GET /api/me` | signed in | Now also returns `children` and `children_assignments` |
+| `GET /api/wishlist/<id>/export` | owner or parent | Plain-text version of the list for chat or email: `{text, item_count, filename}`. It never includes purchase status. |
 | `POST /api/event/update` | organiser | Accepts `avoid_household` |
 
 ---
@@ -143,6 +144,7 @@ The tests run 50 draws with mixed households and assert that the rules hold ever
 - **Session cookie:** a random 32-byte token in an `HttpOnly; SameSite=Lax` cookie lasting 30 days. `Secure` is added when the proxy reports HTTPS (`X-Forwarded-Proto`), or always or never with `COOKIE_SECURE`. The token is not returned in JSON bodies. API responses are `Cache-Control: no-store`. Expired sessions are purged at startup and on each login.
 - **Lockout:** 5 failed sign-ins lock an account for 30 minutes. Each attempt is reserved inside a `BEGIN IMMEDIATE` transaction *before* the password is checked, so concurrent guesses can't go beyond the limit (a test fires 20 at once). The organiser can unlock an account early. Unknown usernames still pay the hashing cost, so response timing doesn't reveal which usernames exist.
 - **Organiser password reset:** generates a 12-character temporary password from an unambiguous character set, shown to the organiser once. It also clears any lock and signs the user out everywhere. Until they choose a new password, that user's session can only reach `/api/me`, `/api/logout` and `/api/account/password`. Every other endpoint returns `403 password_change_required`, and the UI shows only the change-password screen.
+- **Wishlist text export:** `get_wishlist_export()` reads only `wishlist_items`, `users.display_name` and `event_settings`. It never touches the `purchases` table, and the text formatter has no purchase input at all. A test exports a list, marks items as bought, exports again, and asserts the two texts are identical. Export is limited to the list's owner or managing parent.
 - **Changing your own password** (My Account) requires the current password, except straight after a reset. It also signs out your other sessions.
 - The family passcode on registration is compared in constant time. The server sends the `nosniff`, `X-Frame-Options` and `Referrer-Policy` security headers.
 
@@ -182,8 +184,8 @@ The tests run 50 draws with mixed households and assert that the rules hold ever
 
 ```bash
 python3 server.py              # http://localhost:8082
-python3 test_database.py       # 11 tests: auth, privacy, draw, children, households, migration, lockout, resets
-python3 test_server.py         # 6 tests: end-to-end API, children, passcode, cookie flags, lockout, forced change
+python3 test_database.py       # 12 tests: auth, privacy, draw, children, households, migration, lockout, resets, export
+python3 test_server.py         # 7 tests: end-to-end API, children, passcode, cookie flags, lockout, forced change, export
 ```
 
 The new UI views were also checked in headless Chrome against a seeded database: the Children page, the parent and outsider views of a child's list, Family Lists, the organiser roster, and the post-draw dashboard and Children page.

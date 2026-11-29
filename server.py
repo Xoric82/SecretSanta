@@ -7,6 +7,7 @@ Serves modern web frontend and provides secure REST API.
 import os
 import sys
 import json
+import re
 import secrets
 import urllib.parse
 from http import HTTPStatus
@@ -168,6 +169,14 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
             return None
         return user
 
+    def site_url(self) -> str:
+        """Public base URL as seen by the browser (via the reverse proxy), for export footers."""
+        host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or ""
+        host = host.split(",")[0].strip()
+        if not re.fullmatch(r"[A-Za-z0-9.\-]+(:\d{1,5})?", host):
+            return ""
+        return f"{'https' if self.is_https_request() else 'http'}://{host}"
+
     def require_organiser(self, user) -> bool:
         if user["role"] != "organiser":
             self.send_error_json("Only the organiser can do that", HTTPStatus.FORBIDDEN)
@@ -324,6 +333,18 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
         # /api/children (Child profiles managed by the current user)
         if path == "/api/children":
             self.send_json({"children": db.get_children(current_user["id"])})
+            return
+
+        # /api/wishlist/<user_id>/export (plain text for chat/email; owner or managing parent only)
+        export_user_id = parse_id_path(path, "/api/wishlist/", "/export")
+        if export_user_id is not None:
+            if not db.get_user(export_user_id):
+                self.send_error_json("User not found", HTTPStatus.NOT_FOUND)
+                return
+            if not db.can_manage(current_user["id"], export_user_id):
+                self.send_error_json("You can only export your own or your children's wishlists", HTTPStatus.FORBIDDEN)
+                return
+            self.send_json(db.get_wishlist_export(export_user_id, site_url=self.site_url()))
             return
 
         # /api/wishlist/<user_id>

@@ -396,6 +396,33 @@ class TestSecretSantaServer(unittest.TestCase):
             "POST", "/api/account/password", {"current_password": "bobs-new-pw", "new_password": "another-pw"}, cookie=tok)
         self.assertEqual(status, 200)
 
+    def test_wishlist_export_permissions(self):
+        alice, alice_tok, _ = self.register("alice")
+        bob, bob_tok, _ = self.register("bob")
+        _, item, _, _ = self.make_request("POST", "/api/wishlist", {"title": "Scarf"}, cookie=alice_tok)
+        self.make_request("POST", f"/api/wishlist/{item['id']}/purchase", cookie=bob_tok)
+        _, kid, _, _ = self.make_request("POST", "/api/children", {"display_name": "Kiddo"}, cookie=alice_tok)
+
+        status, _, _, _ = self.make_request("GET", f"/api/wishlist/{alice['id']}/export")
+        self.assertEqual(status, 401)
+        status, res, _, _ = self.make_request(
+            "GET", f"/api/wishlist/{alice['id']}/export", cookie=alice_tok,
+            headers={"X-Forwarded-Proto": "https", "Host": "santa.example.com"})
+        self.assertEqual(status, 200)
+        self.assertIn("1. Scarf", res["text"])
+        self.assertNotIn("urchased", res["text"])
+        self.assertNotIn("Bob", res["text"])
+        self.assertIn("shared from https://santa.example.com", res["text"])
+
+        # Parent can export a child's list; others can't export someone else's
+        status, res, _, _ = self.make_request("GET", f"/api/wishlist/{kid['id']}/export", cookie=alice_tok)
+        self.assertEqual(status, 200)
+        self.assertTrue(res["text"].startswith("🎁 Kiddo's Wishlist"))
+        status, _, _, _ = self.make_request("GET", f"/api/wishlist/{alice['id']}/export", cookie=bob_tok)
+        self.assertEqual(status, 403)
+        status, _, _, _ = self.make_request("GET", "/api/wishlist/99999/export", cookie=alice_tok)
+        self.assertEqual(status, 404)
+
     def test_registration_passphrase(self):
         # Set registration passphrase in environment
         os.environ["REGISTRATION_PASSPHRASE"] = "FamilySecret2026!"

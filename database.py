@@ -1065,3 +1065,89 @@ def toggle_purchase_item(item_id: int, buyer_user_id: int, db_path: Optional[str
         "item_id": item_id,
         "is_purchased": is_purchased
     }
+
+
+# ==========================================
+# Plain-text Wishlist Export (for chat / email)
+# ==========================================
+
+def format_wishlist_text(owner_name: str, items: List[Dict[str, Any]],
+                         event: Optional[Dict[str, Any]] = None, site_url: str = "") -> str:
+    """
+    Renders a wishlist as plain text that reads well when pasted into a chat app or email.
+    Takes only item content fields: purchase status is never an input, so it can't leak.
+    """
+    lines = [f"🎁 {owner_name}'s Wishlist"]
+
+    event = event or {}
+    meta = [part for part in (
+        (event.get("event_name") or "").strip(),
+        f"Budget: {event['budget_limit'].strip()}" if (event.get("budget_limit") or "").strip() else "",
+        f"Reveal: {event['reveal_date'].strip()}" if (event.get("reveal_date") or "").strip() else "",
+    ) if part]
+    if meta:
+        lines.append(" · ".join(meta))
+    lines.append("")
+
+    if not items:
+        lines.append("No gift ideas added yet. Check back soon!")
+    else:
+        top = [i for i in items if i.get("priority") == 2]
+        rest = [i for i in items if i.get("priority") != 2]
+        sections = [("⭐ Top picks", top), ("🎄 Also on the list", rest)] if top and rest else [("", items)]
+
+        number = 1
+        for heading, section_items in sections:
+            if heading:
+                lines.append(heading)
+            for item in section_items:
+                title = (item.get("title") or "").strip()
+                price = (item.get("price") or "").strip()
+                lines.append(f"{number}. {title}" + (f" — {price}" if price else ""))
+                for desc_line in (item.get("description") or "").strip().splitlines():
+                    if desc_line.strip():
+                        lines.append(f"   {desc_line.strip()}")
+                url = (item.get("url") or "").strip()
+                if url:
+                    lines.append(f"   🔗 {url}")
+                lines.append("")
+                number += 1
+
+    count = len(items)
+    footer = f"{count} gift idea{'s' if count != 1 else ''}"
+    if site_url:
+        footer += f" · shared from {site_url}"
+    lines.append(footer)
+    return "\n".join(lines)
+
+
+def get_wishlist_export(user_id: int, site_url: str = "", db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Builds the plain-text export for one wishlist. Deliberately never reads the purchases table."""
+    conn = get_db_connection(db_path)
+    try:
+        user = conn.execute("SELECT display_name FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not user:
+            return None
+        items = [dict(r) for r in conn.execute(
+            """
+            SELECT title, description, url, price, priority
+            FROM wishlist_items
+            WHERE user_id = ?
+            ORDER BY priority DESC, created_at DESC, id DESC
+            """,
+            (user_id,)
+        ).fetchall()]
+        event_row = conn.execute(
+            "SELECT event_name, budget_limit, reveal_date FROM event_settings WHERE id = 1"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    name = user["display_name"]
+    slug = "".join(ch if ch.isalnum() else "-" for ch in name.lower()).strip("-")
+    slug = "-".join(part for part in slug.split("-") if part) or "my"
+    return {
+        "text": format_wishlist_text(name, items, dict(event_row) if event_row else None, site_url),
+        "item_count": len(items),
+        "filename": f"{slug}-wishlist.txt",
+    }

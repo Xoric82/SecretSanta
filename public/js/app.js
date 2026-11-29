@@ -692,6 +692,15 @@ async function renderWishlistView(userId, isOwner) {
       addBtn.innerHTML = '<span>+</span> Add Gift Idea';
       addBtn.addEventListener('click', () => openItemDialog(null, userId));
       headerActions.append(addBtn);
+
+      const shareBtn = document.createElement('button');
+      shareBtn.type = 'button';
+      shareBtn.className = 'btn btn-secondary';
+      shareBtn.textContent = '📋 Share as Text';
+      shareBtn.title = 'Copy this wishlist as text for a chat or email';
+      shareBtn.disabled = (data.items || []).length === 0;
+      shareBtn.addEventListener('click', () => openExportDialog(userId));
+      headerActions.append(shareBtn);
     }
     if (!isOwner) {
       const backLink = document.createElement('a');
@@ -1476,6 +1485,61 @@ function buildAccountControls(u) {
   return wrap;
 }
 
+// ==========================================
+// Share Wishlist as Text
+// ==========================================
+
+let currentExport = null; // { text, filename }
+
+async function openExportDialog(userId) {
+  const dialog = document.getElementById('export-dialog');
+  const textarea = document.getElementById('export-text');
+  if (!dialog || !textarea) return;
+  try {
+    currentExport = await api(`/api/wishlist/${userId}/export`);
+    textarea.value = currentExport.text;
+    textarea.rows = Math.min(20, Math.max(8, currentExport.text.split('\n').length + 1));
+    dialog.showModal();
+    textarea.focus();
+    textarea.setSelectionRange(0, 0);
+    textarea.scrollTop = 0;
+  } catch (err) {
+    showToast(err.message || 'Could not export wishlist', 'error');
+  }
+}
+
+function initExportDialog() {
+  const textarea = document.getElementById('export-text');
+  const copyBtn = document.getElementById('export-copy-btn');
+  const downloadBtn = document.getElementById('export-download-btn');
+  if (!textarea || !copyBtn || !downloadBtn) return;
+
+  copyBtn.addEventListener('click', async () => {
+    try {
+      // Clipboard API needs a secure context (HTTPS or localhost)
+      await navigator.clipboard.writeText(textarea.value);
+      showToast('Wishlist copied. Paste it into your chat or email 🎁', 'success');
+    } catch {
+      textarea.focus();
+      textarea.select();
+      showToast('Text selected. Press Ctrl+C / Cmd+C to copy', 'info');
+    }
+  });
+
+  downloadBtn.addEventListener('click', () => {
+    if (!currentExport) return;
+    const blob = new Blob([currentExport.text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = currentExport.filename || 'wishlist.txt';
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+}
+
 function showTempPassword(res) {
   const dialog = document.getElementById('temp-password-dialog');
   if (!dialog) return;
@@ -1537,7 +1601,8 @@ function openSettingsDialog() {
 // ==========================================
 
 function initDialogListeners() {
-  ['item-dialog', 'draw-dialog', 'reset-dialog', 'settings-dialog', 'child-dialog', 'temp-password-dialog'].forEach(setupDialog);
+  ['item-dialog', 'draw-dialog', 'reset-dialog', 'settings-dialog', 'child-dialog', 'temp-password-dialog', 'export-dialog'].forEach(setupDialog);
+  initExportDialog();
 
   // Copy temporary password (Clipboard API needs a secure context; fall back to selecting the text)
   const copyBtn = document.getElementById('copy-temp-password-btn');

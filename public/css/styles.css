@@ -1097,3 +1097,17 @@ nav.main-nav a.user-chip.active {
   border-color: var(--color-border-hover);
   background-color: var(--color-surface-hover);
 }
+
+/* Share wishlist as text */
+.export-text {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.875rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  resize: vertical;
+  background-color: var(--color-surface-subtle);
+}
+
+dialog:has(.export-text) {
+  inline-size: min(640px, calc(100vw - 2rem));
+}

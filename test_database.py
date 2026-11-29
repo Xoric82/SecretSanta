@@ -407,5 +407,42 @@ class TestSecretSantaDatabase(unittest.TestCase):
         self.assertIsNotNone(db.get_user_from_session(live, db_path=TEST_DB))
 
 
+    def test_wishlist_export_text(self):
+        alice = db.create_user("alice", "Alice", "pw1234", db_path=TEST_DB)
+        bob = db.create_user("bob", "Bobby Buyer", "pw1234", db_path=TEST_DB)
+        db.update_event_settings("Smith Family Santa", "£20 - £40", "Christmas Eve", "", db_path=TEST_DB)
+
+        empty = db.get_wishlist_export(alice["id"], db_path=TEST_DB)
+        self.assertIn("No gift ideas added yet", empty["text"])
+        self.assertEqual(empty["item_count"], 0)
+
+        socks = db.add_wishlist_item(alice["id"], "Wool socks", "Size 6\n\nGrey or navy", "", "", 1, db_path=TEST_DB)
+        db.add_wishlist_item(alice["id"], "Headphones", "Over-ear", "https://example.com/hp", "£35", 2, db_path=TEST_DB)
+
+        before = db.get_wishlist_export(alice["id"], site_url="https://santa.example", db_path=TEST_DB)
+        text = before["text"]
+        self.assertEqual(before["filename"], "alice-wishlist.txt")
+        self.assertTrue(text.startswith("🎁 Alice's Wishlist\nSmith Family Santa · Budget: £20 - £40 · Reveal: Christmas Eve"))
+        # Top picks first, numbering continues across sections, details indented
+        self.assertIn("⭐ Top picks\n1. Headphones — £35\n   Over-ear\n   🔗 https://example.com/hp", text)
+        self.assertIn("🎄 Also on the list\n2. Wool socks\n   Size 6\n   Grey or navy", text)
+        self.assertTrue(text.endswith("2 gift ideas · shared from https://santa.example"))
+
+        # CRITICAL: purchase status never appears; export is identical after a purchase
+        db.toggle_purchase_item(socks["id"], bob["id"], db_path=TEST_DB)
+        after = db.get_wishlist_export(alice["id"], site_url="https://santa.example", db_path=TEST_DB)
+        self.assertEqual(before["text"], after["text"])
+        self.assertNotIn("Bobby", after["text"])
+        self.assertNotIn("urchased", after["text"])
+
+        # Single priority level: no section headings
+        carol = db.create_user("carol", "Carol", "pw1234", db_path=TEST_DB)
+        db.add_wishlist_item(carol["id"], "Book", db_path=TEST_DB)
+        plain = db.get_wishlist_export(carol["id"], db_path=TEST_DB)["text"]
+        self.assertNotIn("Top picks", plain)
+        self.assertIn("\n1. Book\n", plain)
+        self.assertTrue(plain.endswith("1 gift idea"))
+
+
 if __name__ == "__main__":
     unittest.main()

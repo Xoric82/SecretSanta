@@ -6,7 +6,7 @@
   <title>Family Secret Santa</title>
   <meta name="description" content="A simple, private Secret Santa app with wishlist management and secret gift purchasing for family members.">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <link rel="stylesheet" href="/css/styles.css?v=1.4">
+  <link rel="stylesheet" href="/css/styles.css?v=1.5">
 </head>
 <body>
   <!-- Accessible Live Announcer for Screen Readers -->
@@ -217,6 +217,25 @@
     </div>
   </dialog>
 
+  <!-- Share Wishlist as Text Dialog -->
+  <dialog id="export-dialog" aria-labelledby="export-dialog-title">
+    <div class="dialog-header">
+      <h2 class="dialog-title" id="export-dialog-title">📋 Share Wishlist as Text</h2>
+      <button type="button" class="dialog-close" data-action="close-dialog" aria-label="Close dialog">&times;</button>
+    </div>
+    <div class="dialog-body">
+      <p class="form-hint" style="margin-top: 0; margin-bottom: 0.75rem;">
+        Copy this into a chat or email. It lists the gift ideas only. It never shows what has been bought.
+      </p>
+      <label class="sr-only" for="export-text">Wishlist text</label>
+      <textarea class="form-textarea export-text" id="export-text" readonly rows="14" spellcheck="false"></textarea>
+    </div>
+    <div class="dialog-footer">
+      <button type="button" class="btn btn-secondary" id="export-download-btn">⬇️ Download .txt</button>
+      <button type="button" class="btn btn-primary" id="export-copy-btn">📋 Copy to Clipboard</button>
+    </div>
+  </dialog>
+
   <!-- Toast Notification Container -->
   <div id="toast-container" aria-live="polite"></div>
 
@@ -228,6 +247,6 @@
   </footer>
 
   <!-- Main ES Module Script -->
-  <script type="module" src="/js/app.js?v=1.4"></script>
+  <script type="module" src="/js/app.js?v=1.5"></script>
 </body>
 </html>

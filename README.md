@@ -21,6 +21,7 @@ Built with **native Modern Web Standards** following [Google Chrome's Modern Web
 - **Wishlist Management:**
   - Add items with titles, details, size/color notes, store links, price estimates, and priority ratings.
   - Edit or delete items anytime.
+  - **Share as Text:** copy your list (or your child's list) as neatly formatted plain text to paste into a chat or email, or download it as a `.txt` file. Top picks are listed first, with prices, notes and links. The text never shows what has been bought.
 - **Strict Secret Santa Privacy Shield:**
   - Users can view any other family member's wishlist and mark items as **Purchased** (or unmark if bought by mistake).
   - **The owner of the wishlist NEVER sees which items have been purchased or who bought them.** This privacy is enforced strictly at the database/API level, so even inspecting network traffic will never spoil the surprise!
