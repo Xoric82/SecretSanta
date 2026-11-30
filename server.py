@@ -14,6 +14,7 @@ from http import HTTPStatus
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from http.cookies import SimpleCookie
 import database as db
+import notifications
 
 db.load_env_file()
 
@@ -177,6 +178,56 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
             return ""
         return f"{'https' if self.is_https_request() else 'http'}://{host}"
 
+    def notify(self, fn, *args):
+        """Runs a notification hook without ever failing the user's actual request."""
+        try:
+            fn(*args)
+        except Exception as e:
+            print(f"[notify] {fn.__name__} failed: {e}")
+
+    def send_html(self, body: str, status=HTTPStatus.OK):
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_unsubscribe(self, method: str, query: dict):
+        """Email unsubscribe link. GET shows a confirm button (mail scanners prefetch links);
+        POST, including RFC 8058 one-click from the List-Unsubscribe header, actually unsubscribes."""
+        token = (query.get("token") or [""])[0]
+        if method == "GET":
+            conn_name = None
+            if token:
+                c = db.get_db_connection()
+                try:
+                    row = c.execute(
+                        "SELECT display_name FROM users WHERE email_token = ? AND parent_id IS NULL", (token,)
+                    ).fetchone()
+                finally:
+                    c.close()
+                conn_name = row["display_name"] if row else None
+            if conn_name:
+                self.send_html(notifications.render_unsubscribe_page("confirm", conn_name, token))
+            else:
+                self.send_html(notifications.render_unsubscribe_page("invalid"), HTTPStatus.NOT_FOUND)
+            return
+        # Drain any form / one-click body
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            if 0 < length <= 4096:
+                self.rfile.read(length)
+        except ValueError:
+            pass
+        name = notifications.unsubscribe_by_token(token)
+        if name:
+            self.send_html(notifications.render_unsubscribe_page("done", name))
+        else:
+            self.send_html(notifications.render_unsubscribe_page("invalid"), HTTPStatus.NOT_FOUND)
+
     def require_organiser(self, user) -> bool:
         if user["role"] != "organiser":
             self.send_error_json("Only the organiser can do that", HTTPStatus.FORBIDDEN)
@@ -242,7 +293,9 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
         if not path:
             path = "/"
 
-        if path.startswith("/api/"):
+        if path == "/api/email/unsubscribe":
+            self.handle_unsubscribe("GET", urllib.parse.parse_qs(parsed.query))
+        elif path.startswith("/api/"):
             self.handle_api_get(path, urllib.parse.parse_qs(parsed.query))
         else:
             self.serve_static(path)
@@ -250,7 +303,9 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/")
-        if path.startswith("/api/"):
+        if path == "/api/email/unsubscribe":
+            self.handle_unsubscribe("POST", urllib.parse.parse_qs(parsed.query))
+        elif path.startswith("/api/"):
             self.handle_api_post(path)
         else:
             self.send_error(HTTPStatus.NOT_FOUND, "Endpoint not found")
@@ -285,10 +340,12 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
                     "user": None,
                     "assignment": None,
                     "event": db.get_event_settings(),
-                    "requires_registration_code": requires_code
+                    "requires_registration_code": requires_code,
+                    "email_enabled": notifications.is_enabled()
                 })
                 return
 
+            notifications.observe_site_url(self.site_url())
             event = db.get_event_settings()
             assignment = db.get_user_assignment(user["id"]) if event["is_drawn"] else None
             children_assignments = db.get_children_assignments(user["id"]) if event["is_drawn"] else []
@@ -297,6 +354,8 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
                 "assignment": assignment,
                 "children": db.get_children(user["id"]),
                 "children_assignments": children_assignments,
+                "following": [f["target_user_id"] for f in notifications.list_following(user["id"])],
+                "email_enabled": notifications.is_enabled(),
                 "event": event,
                 "requires_registration_code": requires_code
             })
@@ -335,6 +394,19 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
             self.send_json({"children": db.get_children(current_user["id"])})
             return
 
+        # /api/subscriptions (Wishlists I follow; private to me)
+        if path == "/api/subscriptions":
+            self.send_json({"following": notifications.list_following(current_user["id"])})
+            return
+
+        # /api/account/notifications
+        if path == "/api/account/notifications":
+            settings = notifications.get_settings(current_user["id"])
+            if current_user["role"] == "organiser":
+                settings["outbox"] = notifications.get_outbox_status()
+            self.send_json(settings)
+            return
+
         # /api/wishlist/<user_id>/export (plain text for chat/email; owner or managing parent only)
         export_user_id = parse_id_path(path, "/api/wishlist/", "/export")
         if export_user_id is not None:
@@ -369,6 +441,9 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
                     "in_draw": target_user["in_draw"]
                 },
                 "is_owner": (viewer_id == target_user_id),
+                "is_following": target_user_id in {
+                    f["target_user_id"] for f in notifications.list_following(viewer_id)
+                },
                 # Parents can add/edit/delete items on their children's lists
                 "can_manage": (target_user["parent_id"] == viewer_id) or (viewer_id == target_user_id),
                 "items": items
@@ -399,7 +474,11 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
             display_name = data.get("display_name", "")
             password = data.get("password", "")
             try:
-                user = db.create_user(username, display_name, password)
+                email = data.get("email", "")
+                notify_consent = data.get("notify_consent") is True
+                if not isinstance(email, str):
+                    raise ValueError("Please enter a valid email address")
+                user = db.create_user(username, display_name, password, email=email, notify_consent=notify_consent)
                 token = db.create_session(user["id"])
                 # The token travels only in the HttpOnly cookie, never in a JS-readable body
                 self.send_json({
@@ -472,6 +551,15 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
                 self.send_error_json(str(e))
             return
 
+        # /api/account/test-email
+        if path == "/api/account/test-email":
+            try:
+                address = notifications.queue_test_email(current_user["id"])
+                self.send_json({"status": "queued", "email": address})
+            except ValueError as e:
+                self.send_error_json(str(e))
+            return
+
         # /api/admin/users/<id>/reset-password and /unlock (Organiser only)
         reset_id = parse_id_path(path, "/api/admin/users/", "/reset-password")
         unlock_id = parse_id_path(path, "/api/admin/users/", "/unlock")
@@ -527,6 +615,7 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
                 return
             try:
                 res = db.perform_secret_santa_draw()
+                self.notify(notifications.auto_subscribe_for_draw)
                 self.send_json(res)
             except ValueError as e:
                 self.send_error_json(str(e))
@@ -538,6 +627,7 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
                 self.send_error_json("Only the organiser can reset the draw", HTTPStatus.FORBIDDEN)
                 return
             db.reset_secret_santa_draw()
+            self.notify(notifications.remove_draw_subscriptions)
             self.send_json({"status": "success", "message": "Draw has been reset."})
             return
 
@@ -586,6 +676,7 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
                 item = db.add_wishlist_item(
                     owner_id, title, description, url, price, priority
                 )
+                self.notify(notifications.record_item_added, item["id"], current_user["id"])
                 self.send_json(item, status=HTTPStatus.CREATED)
             except ValueError as e:
                 self.send_error_json(str(e))
@@ -598,6 +689,10 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
                 item_id = int(parts[3])
                 try:
                     res = db.toggle_purchase_item(item_id, current_user["id"])
+                    if res["is_purchased"]:
+                        self.notify(notifications.record_item_purchased, item_id, current_user["id"])
+                    else:
+                        self.notify(notifications.cancel_item_purchased, item_id)
                     self.send_json(res)
                 except ValueError as e:
                     self.send_error_json(str(e))
@@ -613,6 +708,31 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
         data = self.read_json_body()
         if data is None:
             self.send_error_json("Invalid JSON request body")
+            return
+
+        # /api/account/notifications {email, notify_consent}
+        if path == "/api/account/notifications":
+            email = data.get("email", "")
+            consent = data.get("notify_consent")
+            if not isinstance(email, str) or not isinstance(consent, bool):
+                self.send_error_json("Invalid request")
+                return
+            try:
+                self.send_json(notifications.update_settings(current_user["id"], email, consent))
+            except ValueError as e:
+                self.send_error_json(str(e))
+            return
+
+        # /api/subscriptions/<user_id> (Follow a wishlist)
+        follow_id = parse_id_path(path, "/api/subscriptions/")
+        if follow_id is not None:
+            try:
+                notifications.follow(current_user["id"], follow_id)
+                self.send_json({"status": "success", "following": True})
+            except LookupError as e:
+                self.send_error_json(str(e), HTTPStatus.NOT_FOUND)
+            except ValueError as e:
+                self.send_error_json(str(e))
             return
 
         # /api/children/<id> (Rename a child profile)
@@ -656,6 +776,13 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
         if not current_user:
             return
 
+        # /api/subscriptions/<user_id> (Unfollow a wishlist)
+        unfollow_id = parse_id_path(path, "/api/subscriptions/")
+        if unfollow_id is not None:
+            notifications.unfollow(current_user["id"], unfollow_id)
+            self.send_json({"status": "success", "following": False})
+            return
+
         # /api/children/<id> (Remove a child profile and their wishlist)
         child_id = parse_id_path(path, "/api/children/")
         if child_id is not None:
@@ -688,6 +815,7 @@ def run_server(host=HOST, port=PORT):
     purged = db.purge_expired_sessions()
     if purged:
         print(f"Removed {purged} expired session(s)")
+    notifications.start_worker()
     server = ThreadingHTTPServer((host, port), SecretSantaRequestHandler)
     print(f"🎄 Secret Santa server running at http://{host}:{port}/")
     try:

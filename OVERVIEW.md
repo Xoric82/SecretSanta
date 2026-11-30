@@ -19,6 +19,10 @@ A self-hosted Secret Santa web app for one family, running on a Proxmox homelab 
 | Web client follows Chrome Modern Web Guidance | ✅ Mostly | Native `<dialog>`, View Transitions, `:has()`, `:user-invalid`, `color-scheme`, ES modules, `aria-live`. The views still use a lot of inline styles and `innerHTML` templates. |
 | **Next step:** a parent creates *n* children and manages their lists | ✅ Done (this change) | §4 |
 | **Next step:** children can be selectively included in the draw | ✅ Done (this change) | §4 |
+| Email address and notification consent on user profiles | ✅ Done | Registration form and **My Account** (§6) |
+| Follow other users' lists; email when an item is added or bought | ✅ Done | [notifications.py](notifications.py) (§6) |
+| Auto-follow your gift recipient's list when you consent | ✅ Done | At draw time, and when consent is turned on after the draw |
+| Festive HTML emails | ✅ Done | Table-based, inline-styled HTML plus a plain-text alternative |
 
 Additional features that were already built: a family registration passcode (`REGISTRATION_PASSPHRASE` in `.env`), event settings (name, budget, reveal date, rules note), a draw reset, a Dockerfile and compose file, a systemd unit, and a Caddyfile.
 
@@ -50,6 +54,7 @@ secretsanta.db
 | [public/index.html](public/index.html) | Page shell and every `<dialog>`: item, draw, reset, settings, child |
 | [public/js/app.js](public/js/app.js) | SPA state, hash router, and the views: landing, auth, dashboard, wishlist, family, children, organiser |
 | [public/css/styles.css](public/css/styles.css) | Design tokens with light and dark themes, and component styles |
+| [notifications.py](notifications.py) | Email notifications: follows, event fan-out, digest batching, Christmas email templates, and the SMTP outbox worker thread |
 | [manage.py](manage.py) | Command-line admin tool: `list`, `unlock <user>` and `reset-password <user>`, for when the organiser is the one locked out |
 | [test_database.py](test_database.py), [test_server.py](test_server.py) | `unittest` suites for the database layer and an end-to-end HTTP test |
 | `Dockerfile`, `docker-compose.yml`, `secretsanta.service`, `Caddyfile`, `.env.example` | Deployment files |
@@ -65,18 +70,24 @@ users ─┬─< wishlist_items ──< purchases (item_id PK → one buyer per 
        │        (user_id)        (buyer_id → users)
        ├─< sessions
        ├─< assignments (giver_id PK, receiver_id; CHECK giver != receiver)
-       └─< users (parent_id → child profiles)          event_settings (single row, id = 1)
+       ├─< users (parent_id → child profiles)          event_settings (single row, id = 1)
+       ├─< subscriptions (subscriber_id → target_user_id, source manual|draw)
+       ├─< notification_events (pending, per recipient)
+       └─< email_outbox (durable send queue)
 ```
 
 | Table | Key columns |
 |---|---|
-| `users` | `username` (unique, case-insensitive), `display_name`, `password_hash`, `salt`, `role` (`organiser` or `user`), **`parent_id`** (NULL for adults, the parent's id for children), **`in_draw`** (0/1, default 1), **`failed_logins`**, **`locked_until`**, **`must_change_password`** |
+| `users` | `username` (unique, case-insensitive), `display_name`, `password_hash`, `salt`, `role` (`organiser` or `user`), **`parent_id`** (NULL for adults, the parent's id for children), **`in_draw`** (0/1, default 1), **`failed_logins`**, **`locked_until`**, **`must_change_password`**, **`email`**, **`notify_consent`**, **`notify_consent_at`**, **`email_token`** (secret used in unsubscribe links) |
+| **`subscriptions`** | `subscriber_id`, `target_user_id`, `source` (`manual` or `draw`). Private to the subscriber. |
+| **`notification_events`** | `recipient_id`, `kind` (`item_added` or `item_purchased`), `target_user_id`, `item_id`, `actor_id`. One row per recipient, deleted once it is folded into an email. |
+| **`email_outbox`** | `to_address`, `subject`, `text_body`, `html_body`, `status` (`pending`, `sent` or `failed`), `attempts`, `next_attempt_at`, `last_error`. Sent rows are deleted after 7 days. |
 | `wishlist_items` | `user_id`, `title`, `description`, `url`, `price`, `priority` (1 = normal, 2 = top pick) |
 | `purchases` | `item_id` (PK), `buyer_id`, `purchased_at` |
 | `assignments` | `giver_id` (PK), `receiver_id`, `assigned_at` |
 | `event_settings` | `event_name`, `budget_limit`, `reveal_date`, `rules_note`, `is_drawn`, `drawn_at`, **`avoid_household`** (default 1) |
 
-Columns in **bold** were added after the first release (children, then account security). `init_db()` runs `_migrate()`, which adds them with `ALTER TABLE` to an existing database, so an existing `secretsanta.db` upgrades in place on the next start without losing data.
+Columns and tables in **bold** were added after the first release (children, then account security, then email notifications). `init_db()` runs `_migrate()`, which adds them with `ALTER TABLE` to an existing database, so an existing `secretsanta.db` upgrades in place on the next start without losing data.
 
 ---
 
@@ -118,6 +129,10 @@ Columns in **bold** were added after the first release (children, then account s
 | `PUT` / `DELETE /api/wishlist/<item>` | owner or parent | Now also allowed for a child's items |
 | `GET /api/wishlist/<id>` | **signed in** | Now also returns `can_manage`, `user.is_child`, `user.parent_display_name` and `user.in_draw` |
 | `GET /api/me` | signed in | Now also returns `children` and `children_assignments` |
+| `GET` / `PUT /api/account/notifications` `{email, notify_consent}` | signed in | Read or update notification settings. The organiser also gets outbox counts and the last error. |
+| `POST /api/account/test-email` | signed in | Queue a test email (at most one per minute) |
+| `GET /api/subscriptions`, `PUT` / `DELETE /api/subscriptions/<user_id>` | signed in | List, follow and unfollow wishlists (your own follows only) |
+| `GET` / `POST /api/email/unsubscribe?token=…` | anyone with the token | Unsubscribe link: GET shows a confirmation page, POST (including one-click) unsubscribes |
 | `GET /api/wishlist/<id>/export` | owner or parent | Plain-text version of the list for chat or email: `{text, item_count, filename}`. It never includes purchase status. |
 | `POST /api/event/update` | organiser | Accepts `avoid_household` |
 
@@ -145,6 +160,13 @@ The tests run 50 draws with mixed households and assert that the rules hold ever
 - **Lockout:** 5 failed sign-ins lock an account for 30 minutes. Each attempt is reserved inside a `BEGIN IMMEDIATE` transaction *before* the password is checked, so concurrent guesses can't go beyond the limit (a test fires 20 at once). The organiser can unlock an account early. Unknown usernames still pay the hashing cost, so response timing doesn't reveal which usernames exist.
 - **Organiser password reset:** generates a 12-character temporary password from an unambiguous character set, shown to the organiser once. It also clears any lock and signs the user out everywhere. Until they choose a new password, that user's session can only reach `/api/me`, `/api/logout` and `/api/account/password`. Every other endpoint returns `403 password_change_required`, and the UI shows only the change-password screen.
 - **Wishlist text export:** `get_wishlist_export()` reads only `wishlist_items`, `users.display_name` and `event_settings`. It never touches the `purchases` table, and the text formatter has no purchase input at all. A test exports a list, marks items as bought, exports again, and asserts the two texts are identical. Export is limited to the list's owner or managing parent.
+- **Email notifications.** These are designed so they can never spoil a surprise:
+  - **Who is emailed:** when an item is added or marked as bought, a notification is created for each follower of that list who has consented and has an email address. The list's owner and the person who made the change are excluded in SQL, and again when the email is assembled. That second check means even a hand-crafted event addressed to the owner is dropped (there's a test for it).
+  - **Following is private.** No endpoint lists who follows a given user. This matters because draw-based auto-follows would otherwise reveal who someone's Secret Santa is.
+  - **Batching and undo.** Each person's notifications are held until their changes have been quiet for `NOTIFY_DELAY_MINUTES` (default 5), capped at `NOTIFY_MAX_WAIT_MINUTES` (default 30), then sent as one email. Un-marking a purchase cancels its pending notification. At send time, purchase notifications are checked against the current purchase state.
+  - **Auto-follow.** Consenting adults follow their recipient's list when names are drawn, and parents follow their children's recipients' lists. Turning consent on after the draw does the same. Resetting the draw removes only these automatic follows; manual follows stay.
+  - **Unsubscribing.** Every email has `List-Unsubscribe` and `List-Unsubscribe-Post` headers (RFC 8058 one-click) and a footer link. Opening the link only shows a confirmation button, because mail scanners prefetch links. Only the POST actually unsubscribes. Withdrawing consent also deletes any pending notifications.
+  - **Sending.** Emails are written to `email_outbox` and sent by a background thread over SMTP: implicit TLS on 465, or STARTTLS. Failures retry with backoff (2, 4, 8, 16 and 32 minutes) and are marked failed after 6 attempts. All user text is HTML-escaped, and only `http(s)` item links are made clickable.
 - **Changing your own password** (My Account) requires the current password, except straight after a reset. It also signs out your other sessions.
 - The family passcode on registration is compared in constant time. The server sends the `nosniff`, `X-Frame-Options` and `Referrer-Policy` security headers.
 
@@ -175,7 +197,8 @@ The tests run 50 draws with mixed households and assert that the rules hold ever
 2. **Registration isn't rate-limited.** The family passcode protects it, but the passcode itself can be guessed without limit. A per-IP limit would need the real client IP from the proxy (`X-Forwarded-For`).
 3. **Lockout can be used to annoy.** Anyone who knows a username can lock that account for 30 minutes. This is the expected trade-off of per-account lockout, and the organiser can unlock it. The minimum password length is still 4 characters.
 4. **No request body size limit.** `Content-Length` is trusted as sent.
-5. **Frontend polish:** `updateView()` does not handle the View Transition promise, so an unhandled rejection is logged when a transition is skipped. Many views use inline styles. The Family Lists page has no search or sort.
+5. **Frontend polish:** Many views use inline styles. The Family Lists page has no search or sort. (`updateView()` now handles View Transition promises and skips the transition when reduced motion is requested.)
+7. **Email addresses aren't verified.** Someone could save another person's address, though only family members with the passcode can register. A confirmation-link step would close this.
 6. **No way to link two adult accounts as one household,** for example partners. *Keep households apart* currently covers only a parent and their children.
 
 ---
@@ -185,7 +208,8 @@ The tests run 50 draws with mixed households and assert that the rules hold ever
 ```bash
 python3 server.py              # http://localhost:8082
 python3 test_database.py       # 12 tests: auth, privacy, draw, children, households, migration, lockout, resets, export
-python3 test_server.py         # 7 tests: end-to-end API, children, passcode, cookie flags, lockout, forced change, export
+python3 test_server.py         # 8 tests: end-to-end API, children, passcode, cookie flags, lockout, forced change, export, notifications
+python3 test_notifications.py  # 15 tests: who gets emailed, batching and undo, escaping, auto-follow, settings, SMTP retries
 ```
 
 The new UI views were also checked in headless Chrome against a seeded database: the Children page, the parent and outsider views of a child's list, Family Lists, the organiser roster, and the post-draw dashboard and Children page.

@@ -423,6 +423,85 @@ class TestSecretSantaServer(unittest.TestCase):
         status, _, _, _ = self.make_request("GET", "/api/wishlist/99999/export", cookie=alice_tok)
         self.assertEqual(status, 404)
 
+    def test_notifications_api(self):
+        os.environ.update({"SMTP_HOST": "smtp.test.invalid", "SMTP_FROM": "santa@example.com",
+                           "SITE_URL": "https://santa.example.com"})
+        try:
+            status, body, alice_tok, _ = self.make_request("POST", "/api/register", {
+                "username": "alice", "display_name": "Alice", "password": "password123",
+                "email": "alice@example.com", "notify_consent": True})
+            self.assertEqual(status, 201)
+            self.assertTrue(body["user"]["notify_consent"])
+            alice = body["user"]
+            status, err, _, _ = self.make_request("POST", "/api/register", {
+                "username": "nomail", "display_name": "No Mail", "password": "password123", "notify_consent": True})
+            self.assertEqual(status, 400)
+            bob, bob_tok, _ = self.register("bob")
+
+            # Bob sets up email via My Account
+            status, settings, _, _ = self.make_request(
+                "PUT", "/api/account/notifications", {"email": "bob@example.com", "notify_consent": True}, cookie=bob_tok)
+            self.assertEqual(status, 200)
+            self.assertTrue(settings["notify_consent"])
+            self.assertTrue(settings["email_enabled"])
+            status, _, _, _ = self.make_request(
+                "PUT", "/api/account/notifications", {"email": "nope", "notify_consent": True}, cookie=bob_tok)
+            self.assertEqual(status, 400)
+
+            # Follow / unfollow; can't follow yourself; following is private
+            status, _, _, _ = self.make_request("PUT", f"/api/subscriptions/{bob['id']}", cookie=bob_tok)
+            self.assertEqual(status, 400)
+            status, _, _, _ = self.make_request("PUT", f"/api/subscriptions/{alice['id']}", cookie=bob_tok)
+            self.assertEqual(status, 200)
+            _, view, _, _ = self.make_request("GET", f"/api/wishlist/{alice['id']}", cookie=bob_tok)
+            self.assertTrue(view["is_following"])
+            _, me, _, _ = self.make_request("GET", "/api/me", cookie=bob_tok)
+            self.assertEqual(me["following"], [alice["id"]])
+            _, me_alice, _, _ = self.make_request("GET", "/api/me", cookie=alice_tok)
+            self.assertEqual(me_alice["following"], [], "Alice must not learn who follows her")
+            self.assertNotIn("follower", json.dumps(view).lower())
+
+            # Changes through the API create notifications; un-marking cancels the purchase one
+            _, item, _, _ = self.make_request("POST", "/api/wishlist", {"title": "Scarf"}, cookie=alice_tok)
+            self.make_request("POST", f"/api/wishlist/{item['id']}/purchase", cookie=bob_tok)
+            conn = db.get_db_connection(TEST_DB)
+            kinds = [r[0] for r in conn.execute("SELECT kind FROM notification_events ORDER BY id")]
+            self.assertEqual(kinds, ["item_added"], "Bob bought it himself, so he isn't told; Alice never is")
+            conn.close()
+
+            status, _, _, _ = self.make_request("DELETE", f"/api/subscriptions/{alice['id']}", cookie=bob_tok)
+            self.assertEqual(status, 200)
+
+            # Test email endpoint
+            status, res, _, _ = self.make_request("POST", "/api/account/test-email", cookie=bob_tok)
+            self.assertEqual(status, 200)
+            self.assertEqual(res["email"], "bob@example.com")
+
+            # Unsubscribe link: GET only confirms, POST unsubscribes
+            conn = db.get_db_connection(TEST_DB)
+            token = conn.execute("SELECT email_token FROM users WHERE id = ?", (bob["id"],)).fetchone()[0]
+            conn.close()
+            req = urllib.request.Request(f"{BASE_URL}/api/email/unsubscribe?token={token}")
+            with urllib.request.urlopen(req) as r:
+                page = r.read().decode()
+                self.assertIn("Unsubscribe me", page)
+            _, settings, _, _ = self.make_request("GET", "/api/account/notifications", cookie=bob_tok)
+            self.assertTrue(settings["notify_consent"], "GET must not unsubscribe (link scanners)")
+            req = urllib.request.Request(f"{BASE_URL}/api/email/unsubscribe?token={token}",
+                                         data=b"List-Unsubscribe=One-Click", method="POST")
+            with urllib.request.urlopen(req) as r:
+                self.assertIn("unsubscribed", r.read().decode())
+            _, settings, _, _ = self.make_request("GET", "/api/account/notifications", cookie=bob_tok)
+            self.assertFalse(settings["notify_consent"])
+            try:
+                urllib.request.urlopen(f"{BASE_URL}/api/email/unsubscribe?token=bogus")
+                self.fail("bogus token should 404")
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 404)
+        finally:
+            for k in ("SMTP_HOST", "SMTP_FROM", "SITE_URL"):
+                os.environ.pop(k, None)
+
     def test_registration_passphrase(self):
         # Set registration passphrase in environment
         os.environ["REGISTRATION_PASSPHRASE"] = "FamilySecret2026!"

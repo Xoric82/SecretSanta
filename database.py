@@ -3,6 +3,7 @@ Database module for Secret Santa Application.
 Uses Python's built-in sqlite3 with Write-Ahead Logging (WAL) for concurrency.
 """
 
+import re
 import sqlite3
 import hashlib
 import secrets
@@ -138,8 +139,64 @@ def _migrate(conn: sqlite3.Connection):
         conn.execute("ALTER TABLE users ADD COLUMN locked_until TEXT")
     if "must_change_password" not in user_cols:
         conn.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0")
+    # Email notifications (adult accounts only)
+    if "email" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN email TEXT")
+    if "notify_consent" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN notify_consent INTEGER NOT NULL DEFAULT 0")
+    if "notify_consent_at" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN notify_consent_at TEXT")
+    if "email_token" not in user_cols:
+        # Random per-user token used by the one-click unsubscribe link in emails
+        conn.execute("ALTER TABLE users ADD COLUMN email_token TEXT")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_users_parent ON users(parent_id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_token ON users(email_token)")
+
+    conn.executescript("""
+    -- Who follows whose wishlist. Private to the subscriber: never exposed to the list owner,
+    -- because draw-based auto-follows would reveal who their Secret Santa is.
+    CREATE TABLE IF NOT EXISTS subscriptions (
+        subscriber_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        target_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        source TEXT NOT NULL DEFAULT 'manual',   -- 'manual' or 'draw'
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (subscriber_id, target_user_id),
+        CHECK (subscriber_id != target_user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_subscriptions_target ON subscriptions(target_user_id);
+
+    -- Pending per-recipient notifications, batched into a digest email after a short delay.
+    CREATE TABLE IF NOT EXISTS notification_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,                       -- 'item_added' or 'item_purchased'
+        target_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        item_id INTEGER NOT NULL REFERENCES wishlist_items(id) ON DELETE CASCADE,
+        actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_notification_events_due ON notification_events(created_at);
+    CREATE INDEX IF NOT EXISTS idx_notification_events_item ON notification_events(item_id, kind);
+
+    -- Durable outbox; a background worker sends and retries.
+    CREATE TABLE IF NOT EXISTS email_outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        recipient_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        to_address TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        text_body TEXT NOT NULL,
+        html_body TEXT NOT NULL,
+        unsubscribe_url TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',   -- 'pending', 'sent', 'failed'
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at TEXT NOT NULL,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_email_outbox_pending ON email_outbox(status, next_attempt_at);
+    """)
 
     if "avoid_household" not in _column_names(conn, "event_settings"):
         conn.execute("ALTER TABLE event_settings ADD COLUMN avoid_household INTEGER NOT NULL DEFAULT 1")
@@ -180,6 +237,8 @@ def _user_dict(row) -> Dict[str, Any]:
         "display_name": row["display_name"],
         "role": row["role"],
         "must_change_password": bool(row["must_change_password"]),
+        "email": row["email"] or "",
+        "notify_consent": bool(row["notify_consent"]),
     }
 
 
@@ -201,7 +260,22 @@ def verify_password(password: str, salt: str, expected_hash: str) -> bool:
     return secrets.compare_digest(computed_hash, expected_hash)
 
 
-def create_user(username: str, display_name: str, password: str, db_path: Optional[str] = None) -> Dict[str, Any]:
+EMAIL_RE = re.compile(r"^[^@\s<>,;\"']+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$")
+
+
+def normalize_email(email: Optional[str]) -> str:
+    """Returns a cleaned email address ('' if blank) or raises ValueError if it looks invalid."""
+    clean = (email or "").strip()
+    if not clean:
+        return ""
+    if len(clean) > 254 or not EMAIL_RE.match(clean):
+        raise ValueError("Please enter a valid email address")
+    local, domain = clean.rsplit("@", 1)
+    return f"{local}@{domain.lower()}"
+
+
+def create_user(username: str, display_name: str, password: str, db_path: Optional[str] = None,
+                email: str = "", notify_consent: bool = False) -> Dict[str, Any]:
     """Registers a new user. If this is the first user, they automatically get 'organiser' role."""
     clean_username = username.strip().lower()
     clean_display = display_name.strip()
@@ -210,6 +284,9 @@ def create_user(username: str, display_name: str, password: str, db_path: Option
     if not clean_display:
         raise ValueError("Display name cannot be empty")
     _validate_new_password(password)
+    clean_email = normalize_email(email)
+    if notify_consent and not clean_email:
+        raise ValueError("Add an email address to receive notifications")
 
     conn = get_db_connection(db_path)
     try:
@@ -222,10 +299,13 @@ def create_user(username: str, display_name: str, password: str, db_path: Option
             try:
                 cur = conn.execute(
                     """
-                    INSERT INTO users (username, display_name, password_hash, salt, role, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO users (username, display_name, password_hash, salt, role, created_at,
+                                       email, notify_consent, notify_consent_at, email_token)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (clean_username, clean_display, pw_hash, salt, role, now)
+                    (clean_username, clean_display, pw_hash, salt, role, now,
+                     clean_email or None, 1 if notify_consent else 0, now if notify_consent else None,
+                     secrets.token_urlsafe(24))
                 )
                 user_id = cur.lastrowid
             except sqlite3.IntegrityError:
@@ -238,7 +318,9 @@ def create_user(username: str, display_name: str, password: str, db_path: Option
         "username": clean_username,
         "display_name": clean_display,
         "role": role,
-        "must_change_password": False
+        "must_change_password": False,
+        "email": clean_email,
+        "notify_consent": bool(notify_consent)
     }
 
 
@@ -262,7 +344,7 @@ def authenticate_user(username: str, password: str, db_path: Optional[str] = Non
             row = conn.execute(
                 """
                 SELECT id, username, display_name, password_hash, salt, role,
-                       failed_logins, locked_until, must_change_password
+                       failed_logins, locked_until, must_change_password, email, notify_consent
                 FROM users WHERE username = ? AND parent_id IS NULL
                 """,
                 (clean_username,)
@@ -438,7 +520,8 @@ def get_user_from_session(token: str, db_path: Optional[str] = None) -> Optional
     try:
         row = conn.execute(
             """
-            SELECT u.id, u.username, u.display_name, u.role, u.must_change_password, s.expires_at
+            SELECT u.id, u.username, u.display_name, u.role, u.must_change_password,
+                   u.email, u.notify_consent, s.expires_at
             FROM sessions s
             JOIN users u ON s.user_id = u.id
             WHERE s.token = ? AND s.expires_at > ?

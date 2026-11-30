@@ -22,6 +22,12 @@ Built with **native Modern Web Standards** following [Google Chrome's Modern Web
   - Add items with titles, details, size/color notes, store links, price estimates, and priority ratings.
   - Edit or delete items anytime.
   - **Share as Text:** copy your list (or your child's list) as neatly formatted plain text to paste into a chat or email, or download it as a `.txt` file. Top picks are listed first, with prices, notes and links. The text never shows what has been bought.
+- **Email Notifications (optional):**
+  - Users can add an email address and opt in to notifications, either at registration or under **My Account**.
+  - **Follow** any family member's wishlist (🔔 button on their list) to get emails when new ideas are added or items are marked as bought.
+  - When names are drawn, everyone who opted in automatically follows their recipient's list, and parents follow their children's recipients.
+  - Changes are bundled into one festive HTML email (with a plain-text version) after a few quiet minutes. Un-marking a purchase within that window cancels its email.
+  - Nobody can see who follows their list, and a list's owner is never emailed about purchases on it. Every email has a one-click unsubscribe link.
 - **Strict Secret Santa Privacy Shield:**
   - Users can view any other family member's wishlist and mark items as **Purchased** (or unmark if bought by mistake).
   - **The owner of the wishlist NEVER sees which items have been purchased or who bought them.** This privacy is enforced strictly at the database/API level, so even inspecting network traffic will never spoil the surprise!
@@ -73,6 +79,9 @@ python3 test_database.py
 
 # Full API & server integration tests
 python3 test_server.py
+
+# Email notifications: privacy rules, batching, auto-follow, SMTP outbox
+python3 test_notifications.py
 ```
 
 ---
@@ -178,6 +187,26 @@ sudo systemctl reload caddy
 ```
 
 Caddy will automatically provision and renew Let's Encrypt / ZeroSSL TLS certificates.
+
+---
+
+## 📧 Email Notifications Setup (Purelymail)
+
+Email is off until `SMTP_HOST` is set. Add the following to `/opt/secretsanta/.env` (or your Docker `.env`), then restart the service:
+
+```bash
+SITE_URL=https://santa.xoric.co.uk
+SMTP_HOST=smtp.purelymail.com
+SMTP_PORT=465
+SMTP_USERNAME=santa@xoric.co.uk
+SMTP_PASSWORD=<your Purelymail app password>
+SMTP_FROM=Secret Santa <santa@xoric.co.uk>
+```
+
+- Port `465` uses TLS from the start. If your network blocks 465, use `SMTP_PORT=587`, which switches to STARTTLS automatically.
+- Keep `.env` readable only by the service user (`chmod 600 .env`), because it now holds the mail password.
+- To check delivery, sign in, open **My Account**, save your email, and click **Send test email**. The organiser also sees sent, waiting and failed counts there, plus the last SMTP error.
+- **Deliverability:** make sure `xoric.co.uk` has the SPF, DKIM and DMARC DNS records that Purelymail's domain setup page lists. Without them, Gmail and Outlook are likely to put these emails in spam.
 
 ---
 

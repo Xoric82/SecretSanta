@@ -20,6 +20,8 @@ const state = {
   itemDialogOwnerId: null, // whose wishlist the item dialog is editing (self or a managed child)
   currentWishlist: null,   // { user, is_owner, items }
   requiresRegistrationCode: false,
+  emailEnabled: false,     // server has SMTP configured
+  following: [],           // ids of wishlists the current user follows
   currentRoute: 'home',
   routeParam: null
 };
@@ -138,8 +140,12 @@ function parseHash() {
 
 // Wrapped with native View Transitions API if supported
 function updateView(renderFn) {
-  if (document.startViewTransition) {
-    document.startViewTransition(() => renderFn());
+  const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (document.startViewTransition && !reduceMotion && document.visibilityState === 'visible') {
+    const transition = document.startViewTransition(() => renderFn());
+    // A skipped/aborted transition is harmless (the DOM still updates); don't surface it as an error
+    transition.ready.catch(() => {});
+    transition.finished.catch(() => {});
   } else {
     renderFn();
   }
@@ -296,7 +302,7 @@ function renderApp() {
         navigate('#login');
         return;
       }
-      renderPasswordView(false);
+      renderAccountView();
       break;
     case 'children':
       if (!state.currentUser) {
@@ -408,6 +414,17 @@ function renderAuthView(initialTab = 'login') {
         <label class="form-label" for="reg-password">Password</label>
         <input class="form-input" type="password" id="reg-password" name="password" required minlength="4" autocomplete="new-password">
       </div>
+      <div class="form-group">
+        <label class="form-label" for="reg-email">Email <span style="font-weight: 400; color: var(--color-text-subtle);">(optional)</span></label>
+        <input class="form-input" type="email" id="reg-email" name="email" autocomplete="email" placeholder="e.g. sarah@example.com">
+      </div>
+      <div class="form-group" id="reg-consent-group" ${state.emailEnabled ? '' : 'hidden'}>
+        <label class="toggle-row" for="reg-consent">
+          <input type="checkbox" id="reg-consent" name="notify_consent">
+          Email me about wishlists I follow
+        </label>
+        <div class="form-hint">New gift ideas and items marked as bought, bundled into short updates. Once names are drawn you'll automatically follow your recipient's list. Unsubscribe any time.</div>
+      </div>
       <div class="form-group" id="reg-passcode-group">
         <label class="form-label" for="reg-passcode">Family Passcode <span style="color: var(--color-primary); font-weight: bold;">*</span></label>
         <input class="form-input" type="password" id="reg-passcode" name="registration_code" autocomplete="off" placeholder="Enter the secret family code">
@@ -478,10 +495,12 @@ function renderAuthView(initialTab = 'login') {
     if (passcodeInput) {
       passcodeInput.style.borderColor = '';
     }
+    const payload = Object.fromEntries(formData);
+    payload.notify_consent = Boolean(regForm.querySelector('#reg-consent')?.checked);
     try {
       const res = await api('/api/register', {
         method: 'POST',
-        body: JSON.stringify(Object.fromEntries(formData))
+        body: JSON.stringify(payload)
       });
       state.currentUser = res.user;
       const roleMsg = res.user.role === 'organiser' ? ' (You are the Organiser!)' : '';
@@ -594,6 +613,20 @@ function renderDashboardView() {
     app.append(kidsSection);
   }
 
+  // Nudge to turn on email updates
+  if (state.emailEnabled && state.currentUser && !state.currentUser.notify_consent) {
+    const nudge = document.createElement('a');
+    nudge.href = '#account';
+    nudge.className = 'shield-notice notify-nudge';
+    nudge.innerHTML = `
+      <span aria-hidden="true" style="font-size: 1.5rem;">🔔</span>
+      <div><strong>Get email updates from the elves.</strong>
+      Hear when new gift ideas are added to lists you follow, or when something's already been bought, so you never double up.
+      <u>Turn on emails →</u></div>
+    `;
+    app.append(nudge);
+  }
+
   // Quick Action Links
   const quickActions = document.createElement('div');
   quickActions.style.display = 'grid';
@@ -703,6 +736,28 @@ async function renderWishlistView(userId, isOwner) {
       headerActions.append(shareBtn);
     }
     if (!isOwner) {
+      const followBtn = document.createElement('button');
+      followBtn.type = 'button';
+      const paintFollow = (on) => {
+        followBtn.className = on ? 'btn btn-secondary follow-btn is-following' : 'btn btn-secondary follow-btn';
+        followBtn.textContent = on ? '🔔 Following' : '🔕 Follow';
+        followBtn.setAttribute('aria-pressed', String(on));
+        followBtn.title = on
+          ? `You'll be emailed when ${data.user.display_name}'s list changes. Click to unfollow.`
+          : `Get an email when ${data.user.display_name} adds ideas or items are bought`;
+      };
+      let isFollowing = Boolean(data.is_following);
+      paintFollow(isFollowing);
+      followBtn.addEventListener('click', async () => {
+        followBtn.disabled = true;
+        if (await toggleFollow(userId, data.user.display_name, !isFollowing)) {
+          isFollowing = !isFollowing;
+          paintFollow(isFollowing);
+        }
+        followBtn.disabled = false;
+      });
+      headerActions.append(followBtn);
+
       const backLink = document.createElement('a');
       backLink.href = isManagedChild ? '#children' : '#family';
       backLink.className = 'btn btn-secondary';
@@ -992,6 +1047,7 @@ function renderFamilyDirectoryView() {
             ${isAssigned ? '<span class="badge badge-priority">Your Match 🎁</span>' : ''}
             ${u.is_child ? '<span class="badge badge-child">🧒 Child</span>' : ''}
             ${u.in_draw === false ? '<span class="badge badge-excluded">Not in draw</span>' : ''}
+            ${state.following.includes(u.id) ? '<span class="badge badge-following" title="You follow this list">🔔</span>' : ''}
           </div>
           <div class="member-role">${escapeHtml(subline)}</div>
         </div>
@@ -1019,12 +1075,9 @@ function renderPasswordView(forced) {
   container.innerHTML = `
     <div class="auth-header">
       <div class="empty-icon" aria-hidden="true">🔑</div>
-      <h1 style="font-size: 1.5rem; font-weight: 700;">${forced ? 'Choose a New Password' : 'My Account'}</h1>
-      <p style="color: var(--color-text-muted); font-size: 0.9375rem;">
-        ${forced
-          ? 'The organiser has reset your password. Please choose a new one to continue.'
-          : `Signed in as <strong>${escapeHtml(state.currentUser.display_name)}</strong> (@${escapeHtml(state.currentUser.username)})`}
-      </p>
+      <h1 style="font-size: ${forced ? '1.5rem' : '1.25rem'}; font-weight: 700;">${forced ? 'Choose a New Password' : 'Change Password'}</h1>
+      ${forced ? `<p style="color: var(--color-text-muted); font-size: 0.9375rem;">
+        The organiser has reset your password. Please choose a new one to continue.</p>` : ''}
     </div>
     <form id="password-form">
       ${forced ? '' : `
@@ -1073,7 +1126,198 @@ function renderPasswordView(forced) {
     }
   });
 
-  (forced ? newInput : form.querySelector('#pw-current')).focus();
+  if (forced) newInput.focus();
+}
+
+// ==========================================
+// My Account: email notifications + following
+// ==========================================
+
+function renderAccountView() {
+  renderNotificationsCard();
+  renderPasswordView(false);
+}
+
+async function renderNotificationsCard() {
+  const app = document.getElementById('app');
+  const card = document.createElement('section');
+  card.className = 'auth-container';
+  card.setAttribute('aria-labelledby', 'notify-heading');
+  card.innerHTML = `
+    <div class="auth-header">
+      <div class="empty-icon" aria-hidden="true">🔔</div>
+      <h1 id="notify-heading" style="font-size: 1.5rem; font-weight: 700;">My Account</h1>
+      <p style="color: var(--color-text-muted); font-size: 0.9375rem;">
+        Signed in as <strong>${escapeHtml(state.currentUser.display_name)}</strong> (@${escapeHtml(state.currentUser.username)})
+      </p>
+    </div>
+    <p class="empty-desc" style="text-align: center;">Loading notification settings…</p>
+  `;
+  app.append(card);
+
+  let settings, following;
+  try {
+    [settings, following] = await Promise.all([
+      api('/api/account/notifications'),
+      api('/api/subscriptions')
+    ]);
+  } catch (err) {
+    card.querySelector('.empty-desc').textContent = err.message || 'Could not load settings';
+    return;
+  }
+  card.querySelector('.empty-desc').remove();
+
+  const form = document.createElement('form');
+  form.id = 'notify-form';
+  form.innerHTML = `
+    <h2 style="font-size: 1.0625rem; margin-bottom: 0.75rem;">📧 Email Notifications</h2>
+    ${settings.email_enabled ? '' : `
+      <div class="shield-notice lock-notice" style="margin-bottom: 1rem;">
+        <div>Email isn't set up on this server yet. You can save your details now, and emails will start once the organiser configures it.</div>
+      </div>`}
+    <div class="form-group">
+      <label class="form-label" for="notify-email">Email address</label>
+      <input class="form-input" type="email" id="notify-email" autocomplete="email" placeholder="you@example.com">
+    </div>
+    <div class="form-group">
+      <label class="toggle-row" for="notify-consent">
+        <input type="checkbox" id="notify-consent">
+        Email me about wishlists I follow
+      </label>
+      <div class="form-hint">
+        You'll get a short round-up when a new gift idea is added to a list you follow, or when an item on it is marked as bought.
+        Once names are drawn, you automatically follow the list of the person you're buying for${state.children.length ? " (and your children's recipients)" : ''}.
+        Nobody can see which lists you follow.
+      </div>
+      ${settings.notify_consent_at ? `<div class="form-hint">Turned on ${escapeHtml(new Date(settings.notify_consent_at).toLocaleDateString())}.</div>` : ''}
+    </div>
+    <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+      <button type="submit" class="btn btn-primary">Save</button>
+      <button type="button" class="btn btn-secondary" id="test-email-btn" ${settings.email_enabled && settings.email ? '' : 'disabled'}>✉️ Send test email</button>
+    </div>
+  `;
+  card.append(form);
+
+  const emailInput = form.querySelector('#notify-email');
+  const consentBox = form.querySelector('#notify-consent');
+  emailInput.value = settings.email || '';
+  consentBox.checked = Boolean(settings.notify_consent);
+  emailInput.addEventListener('input', () => emailInput.setCustomValidity(''));
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (consentBox.checked && !emailInput.value.trim()) {
+      emailInput.setCustomValidity('Add an email address to receive notifications');
+      emailInput.reportValidity();
+      return;
+    }
+    try {
+      const saved = await api('/api/account/notifications', {
+        method: 'PUT',
+        body: JSON.stringify({ email: emailInput.value.trim(), notify_consent: consentBox.checked })
+      });
+      showToast(saved.notify_consent ? 'Notifications on 🔔' : 'Settings saved', 'success');
+      await refreshState();
+      renderApp();
+    } catch (err) {
+      showToast(err.message || 'Could not save settings', 'error');
+    }
+  });
+
+  form.querySelector('#test-email-btn').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await api('/api/account/test-email', { method: 'POST' });
+      showToast(`Test email on its way to ${res.email} 🎄`, 'success');
+    } catch (err) {
+      showToast(err.message || 'Could not send test email', 'error');
+    } finally {
+      setTimeout(() => { btn.disabled = false; }, 5000);
+    }
+  });
+
+  // Followed lists
+  const followSection = document.createElement('div');
+  followSection.style.marginTop = '1.75rem';
+  followSection.innerHTML = '<h2 style="font-size: 1.0625rem; margin-bottom: 0.75rem;">🔔 Wishlists I Follow</h2>';
+  const list = following.following || [];
+  if (list.length === 0) {
+    const p = document.createElement('p');
+    p.className = 'form-hint';
+    p.textContent = 'You are not following any lists yet. Open someone\'s wishlist and click "Follow".';
+    followSection.append(p);
+  } else {
+    const ul = document.createElement('ul');
+    ul.className = 'follow-list';
+    list.forEach(f => {
+      const li = document.createElement('li');
+      const link = document.createElement('a');
+      link.href = `#wishlist/${f.target_user_id}`;
+      link.textContent = f.display_name;
+      li.append(link);
+      if (f.source === 'draw') {
+        const badge = document.createElement('span');
+        badge.className = 'badge badge-priority';
+        badge.textContent = 'Your recipient';
+        badge.title = 'Followed automatically when names were drawn';
+        li.append(' ', badge);
+      } else if (f.is_child) {
+        const badge = document.createElement('span');
+        badge.className = 'badge badge-child';
+        badge.textContent = '🧒 Child';
+        li.append(' ', badge);
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-secondary btn-sm';
+      btn.textContent = 'Unfollow';
+      btn.addEventListener('click', async () => {
+        try {
+          await api(`/api/subscriptions/${f.target_user_id}`, { method: 'DELETE' });
+          showToast(`Unfollowed ${f.display_name}`, 'info');
+          await refreshState();
+          renderApp();
+        } catch (err) {
+          showToast(err.message || 'Could not unfollow', 'error');
+        }
+      });
+      li.append(btn);
+      ul.append(li);
+    });
+    followSection.append(ul);
+  }
+  card.append(followSection);
+
+  // Organiser: outbox health, handy for diagnosing SMTP problems
+  if (settings.outbox) {
+    const o = settings.outbox;
+    const health = document.createElement('div');
+    health.className = 'form-hint';
+    health.style.marginTop = '1.25rem';
+    health.textContent = `Organiser: ${o.sent} sent recently · ${o.pending} waiting · ${o.failed} failed` +
+      (o.last_error ? ` · last error: ${o.last_error}` : '');
+    card.append(health);
+  }
+}
+
+async function toggleFollow(userId, displayName, follow) {
+  try {
+    await api(`/api/subscriptions/${userId}`, { method: follow ? 'PUT' : 'DELETE' });
+    if (follow) {
+      const consent = state.currentUser && state.currentUser.notify_consent;
+      showToast(consent
+        ? `Following ${displayName}'s list 🔔`
+        : `Following ${displayName}'s list. Turn on emails in My Account to get updates.`, consent ? 'success' : 'info');
+    } else {
+      showToast(`Unfollowed ${displayName}'s list`, 'info');
+    }
+    await refreshState();
+    return true;
+  } catch (err) {
+    showToast(err.message || 'Could not update follow', 'error');
+    return false;
+  }
 }
 
 // ==========================================
@@ -1780,6 +2024,8 @@ async function refreshState() {
     state.assignment = meData.assignment;
     state.children = meData.children || [];
     state.childrenAssignments = meData.children_assignments || [];
+    state.following = meData.following || [];
+    state.emailEnabled = Boolean(meData.email_enabled);
     state.event = meData.event;
     if (meData.requires_registration_code !== undefined) {
       state.requiresRegistrationCode = Boolean(meData.requires_registration_code);

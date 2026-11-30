@@ -1111,3 +1111,61 @@ nav.main-nav a.user-chip.active {
 dialog:has(.export-text) {
   inline-size: min(640px, calc(100vw - 2rem));
 }
+
+/* ==========================================
+   Email notifications & following
+   ========================================== */
+.follow-btn.is-following {
+  border-color: var(--color-gold-border);
+  background-color: var(--color-gold-light);
+  color: var(--color-gold);
+}
+
+.badge-following {
+  background-color: var(--color-gold-light);
+  color: var(--color-gold);
+}
+
+.follow-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.follow-list li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface-subtle);
+}
+
+.follow-list li a {
+  font-weight: 600;
+  color: var(--color-text-main);
+  text-decoration: none;
+}
+
+.follow-list li a:hover {
+  text-decoration: underline;
+}
+
+.follow-list li .btn {
+  margin-inline-start: auto;
+}
+
+.notify-nudge {
+  margin-top: 1.5rem;
+  text-decoration: none;
+  border-color: var(--color-gold-border);
+  background-color: var(--color-gold-light);
+  color: var(--color-text-main);
+}
+
+.notify-nudge:hover {
+  border-color: var(--color-gold);
+}
