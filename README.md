@@ -22,6 +22,7 @@ Built with **native Modern Web Standards** following [Google Chrome's Modern Web
   - Add items with titles, details, size/color notes, store links, price estimates, and priority ratings.
   - Edit or delete items anytime.
   - **Share as Text:** copy your list (or your child's list) as neatly formatted plain text to paste into a chat or email, or download it as a `.txt` file. Top picks are listed first, with prices, notes and links. The text never shows what has been bought.
+  - **Email it to anyone:** when email is set up, the same dialog can send the list to any address (a grandparent, say) as a festive email headed *"[your name] has sent you this wishlist"*, with an optional message. Replies go to your saved email address. Purchase status is never included.
 - **Email Notifications (optional):**
   - Users can add an email address and opt in to notifications, either at registration or under **My Account**.
   - **Follow** any family member's wishlist (🔔 button on their list) to get emails when new ideas are added or items are marked as bought.

@@ -729,8 +729,10 @@ async function renderWishlistView(userId, isOwner) {
       const shareBtn = document.createElement('button');
       shareBtn.type = 'button';
       shareBtn.className = 'btn btn-secondary';
-      shareBtn.textContent = '📋 Share as Text';
-      shareBtn.title = 'Copy this wishlist as text for a chat or email';
+      shareBtn.textContent = state.emailEnabled ? '📤 Share' : '📋 Share as Text';
+      shareBtn.title = state.emailEnabled
+        ? 'Copy this wishlist as text, or email it to someone'
+        : 'Copy this wishlist as text for a chat or email';
       shareBtn.disabled = (data.items || []).length === 0;
       shareBtn.addEventListener('click', () => openExportDialog(userId));
       headerActions.append(shareBtn);
@@ -1733,15 +1735,20 @@ function buildAccountControls(u) {
 // Share Wishlist as Text
 // ==========================================
 
-let currentExport = null; // { text, filename }
+let currentExport = null; // { text, filename, userId }
 
 async function openExportDialog(userId) {
   const dialog = document.getElementById('export-dialog');
   const textarea = document.getElementById('export-text');
   if (!dialog || !textarea) return;
   try {
-    currentExport = await api(`/api/wishlist/${userId}/export`);
+    currentExport = { ...(await api(`/api/wishlist/${userId}/export`)), userId };
     textarea.value = currentExport.text;
+    const emailForm = document.getElementById('export-email-form');
+    if (emailForm) {
+      emailForm.hidden = !state.emailEnabled || !currentExport.item_count;
+      emailForm.reset();
+    }
     textarea.rows = Math.min(20, Math.max(8, currentExport.text.split('\n').length + 1));
     dialog.showModal();
     textarea.focus();
@@ -1769,6 +1776,37 @@ function initExportDialog() {
       showToast('Text selected. Press Ctrl+C / Cmd+C to copy', 'info');
     }
   });
+
+  const emailForm = document.getElementById('export-email-form');
+  if (emailForm) {
+    const toInput = emailForm.querySelector('#export-email-to');
+    toInput.addEventListener('input', () => toInput.setCustomValidity(''));
+    emailForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!currentExport) return;
+      if (!toInput.checkValidity()) {
+        toInput.reportValidity();
+        return;
+      }
+      const btn = emailForm.querySelector('#export-email-btn');
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/wishlist/${currentExport.userId}/email`, {
+          method: 'POST',
+          body: JSON.stringify({
+            to: toInput.value.trim(),
+            note: emailForm.querySelector('#export-email-note').value,
+          }),
+        });
+        showToast(`Wishlist on its way to ${res.email} 🎁`, 'success');
+        emailForm.reset();
+      } catch (err) {
+        showToast(err.message || 'Could not send the email', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
 
   downloadBtn.addEventListener('click', () => {
     if (!currentExport) return;

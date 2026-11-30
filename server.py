@@ -560,6 +560,26 @@ class SecretSantaRequestHandler(BaseHTTPRequestHandler):
                 self.send_error_json(str(e))
             return
 
+        # /api/wishlist/<user_id>/email (send a list to anyone by email; owner or managing parent only)
+        email_list_id = parse_id_path(path, "/api/wishlist/", "/email")
+        if email_list_id is not None:
+            if not db.get_user(email_list_id):
+                self.send_error_json("User not found", HTTPStatus.NOT_FOUND)
+                return
+            if not db.can_manage(current_user["id"], email_list_id):
+                self.send_error_json("You can only email your own or your children's wishlists", HTTPStatus.FORBIDDEN)
+                return
+            to_address, note = data.get("to", ""), data.get("note", "")
+            if not isinstance(to_address, str) or not isinstance(note, str):
+                self.send_error_json("Invalid request")
+                return
+            try:
+                address = notifications.send_wishlist_email(current_user["id"], email_list_id, to_address, note)
+                self.send_json({"status": "queued", "email": address})
+            except ValueError as e:
+                self.send_error_json(str(e))
+            return
+
         # /api/admin/users/<id>/reset-password and /unlock (Organiser only)
         reset_id = parse_id_path(path, "/api/admin/users/", "/reset-password")
         unlock_id = parse_id_path(path, "/api/admin/users/", "/unlock")

@@ -200,6 +200,8 @@ def _migrate(conn: sqlite3.Connection):
 
     if "avoid_household" not in _column_names(conn, "event_settings"):
         conn.execute("ALTER TABLE event_settings ADD COLUMN avoid_household INTEGER NOT NULL DEFAULT 1")
+    if "reply_to" not in _column_names(conn, "email_outbox"):
+        conn.execute("ALTER TABLE email_outbox ADD COLUMN reply_to TEXT")
 
 
 MAX_CHILDREN_PER_PARENT = 20
@@ -1204,8 +1206,11 @@ def format_wishlist_text(owner_name: str, items: List[Dict[str, Any]],
     return "\n".join(lines)
 
 
-def get_wishlist_export(user_id: int, site_url: str = "", db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Builds the plain-text export for one wishlist. Deliberately never reads the purchases table."""
+def get_wishlist_share_data(user_id: int, db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """
+    Loads a wishlist for sharing outside the app (text export, email to a friend).
+    Deliberately never reads the purchases table, so purchase status can't leak.
+    """
     conn = get_db_connection(db_path)
     try:
         user = conn.execute("SELECT display_name FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -1225,12 +1230,21 @@ def get_wishlist_export(user_id: int, site_url: str = "", db_path: Optional[str]
         ).fetchone()
     finally:
         conn.close()
+    return {"name": user["display_name"], "items": items, "event": dict(event_row) if event_row else {}}
 
-    name = user["display_name"]
+
+def get_wishlist_export(user_id: int, site_url: str = "", db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Builds the plain-text export for one wishlist."""
+    data = get_wishlist_share_data(user_id, db_path)
+    if not data:
+        return None
+    items = data["items"]
+
+    name = data["name"]
     slug = "".join(ch if ch.isalnum() else "-" for ch in name.lower()).strip("-")
     slug = "-".join(part for part in slug.split("-") if part) or "my"
     return {
-        "text": format_wishlist_text(name, items, dict(event_row) if event_row else None, site_url),
+        "text": format_wishlist_text(name, items, data["event"], site_url),
         "item_count": len(items),
         "filename": f"{slug}-wishlist.txt",
     }

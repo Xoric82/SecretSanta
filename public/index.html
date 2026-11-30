@@ -6,7 +6,7 @@
   <title>Family Secret Santa</title>
   <meta name="description" content="A simple, private Secret Santa app with wishlist management and secret gift purchasing for family members.">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <link rel="stylesheet" href="/css/styles.css?v=1.6">
+  <link rel="stylesheet" href="/css/styles.css?v=1.7">
 </head>
 <body>
   <!-- Accessible Live Announcer for Screen Readers -->
@@ -220,7 +220,7 @@
   <!-- Share Wishlist as Text Dialog -->
   <dialog id="export-dialog" aria-labelledby="export-dialog-title">
     <div class="dialog-header">
-      <h2 class="dialog-title" id="export-dialog-title">📋 Share Wishlist as Text</h2>
+      <h2 class="dialog-title" id="export-dialog-title">📋 Share Wishlist</h2>
       <button type="button" class="dialog-close" data-action="close-dialog" aria-label="Close dialog">&times;</button>
     </div>
     <div class="dialog-body">
@@ -229,6 +229,20 @@
       </p>
       <label class="sr-only" for="export-text">Wishlist text</label>
       <textarea class="form-textarea export-text" id="export-text" readonly rows="14" spellcheck="false"></textarea>
+
+      <form id="export-email-form" class="export-email" hidden novalidate>
+        <h3 class="export-email-title">✉️ Email this list</h3>
+        <p class="form-hint">Send a festive copy to anyone, even if they're not on Secret Santa. It says who sent it and never shows what's been bought.</p>
+        <div class="form-group">
+          <label class="form-label" for="export-email-to">Their email address</label>
+          <input class="form-input" type="email" id="export-email-to" name="to" required maxlength="254" autocomplete="email" placeholder="grandma@example.com">
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="export-email-note">Add a message (optional)</label>
+          <textarea class="form-textarea" id="export-email-note" name="note" rows="2" maxlength="1000" placeholder="Hi Grandma, here are a few ideas for this year! 🎄"></textarea>
+        </div>
+        <button type="submit" class="btn btn-primary" id="export-email-btn">✉️ Send Email</button>
+      </form>
     </div>
     <div class="dialog-footer">
       <button type="button" class="btn btn-secondary" id="export-download-btn">⬇️ Download .txt</button>
@@ -247,6 +261,6 @@
   </footer>
 
   <!-- Main ES Module Script -->
-  <script type="module" src="/js/app.js?v=1.6"></script>
+  <script type="module" src="/js/app.js?v=1.7"></script>
 </body>
 </html>

@@ -28,6 +28,7 @@ class NotificationTestBase(unittest.TestCase):
             "NOTIFY_MAX_WAIT_MINUTES": "30",
         })
         notif._test_email_last_sent.clear()
+        notif._share_email_sends.clear()
 
         mk = lambda u, consent=True: db.create_user(  # noqa: E731
             u, u.title(), "password123", db_path=TEST_DB,
@@ -242,6 +243,67 @@ class TestAutoSubscribe(NotificationTestBase):
         recipient = db.get_user_assignment(self.dave["id"], db_path=TEST_DB)["receiver_id"]
         self.assertEqual([(f["target_user_id"], f["source"]) for f in notif.list_following(self.dave["id"], db_path=TEST_DB)],
                          [(recipient, "draw")])
+
+
+class TestSharedWishlistEmail(NotificationTestBase):
+    def add_items(self):
+        for title, prio in (("Lego set", 2), ("Fluffy socks", 1)):
+            db.add_wishlist_item(self.alice["id"], title, "Size M\nBlue please", "https://shop.example/x", "£20", prio, db_path=TEST_DB)
+
+    def test_sends_without_purchase_status_and_with_reply_to(self):
+        self.add_items()
+        items = db.get_wishlist(self.alice["id"], self.bob["id"], db_path=TEST_DB)
+        db.toggle_purchase_item(items[0]["id"], self.bob["id"], db_path=TEST_DB)
+
+        address = notif.send_wishlist_email(self.alice["id"], self.alice["id"], " Grandma@Example.COM ",
+                                            "Hi Gran <3\nLove A", db_path=TEST_DB)
+        self.assertEqual(address, "Grandma@example.com")
+        [row] = self.outbox()
+        self.assertIsNone(row["recipient_id"])
+        self.assertEqual(row["subject"], "🎁 Alice has sent you their wishlist")
+        self.assertIn("Alice has sent you this wishlist", row["html_body"])
+        self.assertIn("Alice has sent you this wishlist", row["text_body"])
+        self.assertIn("Hi Gran &lt;3<br>Love A", row["html_body"])
+        for body in (row["html_body"], row["text_body"]):
+            self.assertIn("Lego set", body)
+            self.assertIn("Fluffy socks", body)
+            self.assertNotIn("Bob", body)
+            for word in ("bought", "Bought", "urchased"):
+                self.assertNotIn(word, body)
+        self.assertIsNone(row["unsubscribe_url"])
+        self.assertNotIn("#account", row["html_body"])
+
+        sent = []
+        notif.send_pending(sender=sent.append, db_path=TEST_DB)
+        self.assertEqual(sent[0]["Reply-To"], "Alice <alice@example.com>")
+        self.assertEqual(sent[0]["To"], "Grandma@example.com")
+
+    def test_child_list_and_no_reply_to_without_email(self):
+        child = db.create_child(self.erin["id"], "Tiny Tim", db_path=TEST_DB)
+        child_id = child["id"]
+        db.add_wishlist_item(child_id, "Train set", "", "", "", 1, db_path=TEST_DB)
+        notif.send_wishlist_email(self.erin["id"], child_id, "aunt@example.com", db_path=TEST_DB)
+        [row] = self.outbox()
+        self.assertEqual(row["subject"], "🎁 Erin has sent you Tiny Tim's wishlist")
+        self.assertIsNone(row["reply_to"])
+        self.assertIn("not to Erin", row["text_body"])
+
+    def test_validation_and_rate_limit(self):
+        with self.assertRaises(ValueError):
+            notif.send_wishlist_email(self.alice["id"], self.alice["id"], "x@example.com", db_path=TEST_DB)  # empty list
+        self.add_items()
+        for bad in ("", "not-an-email", "a@b.com\nBcc: evil@example.com"):
+            with self.assertRaises(ValueError):
+                notif.send_wishlist_email(self.alice["id"], self.alice["id"], bad, db_path=TEST_DB)
+        with self.assertRaises(ValueError):
+            notif.send_wishlist_email(self.alice["id"], self.alice["id"], "x@example.com", "x" * 1001, db_path=TEST_DB)
+        for _ in range(notif.SHARE_EMAIL_LIMIT):
+            notif.send_wishlist_email(self.alice["id"], self.alice["id"], "x@example.com", db_path=TEST_DB)
+        with self.assertRaises(ValueError):
+            notif.send_wishlist_email(self.alice["id"], self.alice["id"], "x@example.com", db_path=TEST_DB)
+        os.environ.pop("SMTP_HOST")
+        with self.assertRaises(ValueError):
+            notif.send_wishlist_email(self.bob["id"], self.alice["id"], "x@example.com", db_path=TEST_DB)
 
 
 class TestSettingsAndSending(NotificationTestBase):

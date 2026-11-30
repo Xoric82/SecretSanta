@@ -463,6 +463,18 @@ class TestSecretSantaServer(unittest.TestCase):
 
             # Changes through the API create notifications; un-marking cancels the purchase one
             _, item, _, _ = self.make_request("POST", "/api/wishlist", {"title": "Scarf"}, cookie=alice_tok)
+
+            # Email a wishlist to someone outside the app: own list only
+            status, _, _, _ = self.make_request(
+                "POST", f"/api/wishlist/{alice['id']}/email", {"to": "gran@example.com"}, cookie=bob_tok)
+            self.assertEqual(status, 403)
+            status, _, _, _ = self.make_request(
+                "POST", f"/api/wishlist/{alice['id']}/email", {"to": ["gran@example.com"]}, cookie=alice_tok)
+            self.assertEqual(status, 400)
+            status, sent, _, _ = self.make_request(
+                "POST", f"/api/wishlist/{alice['id']}/email", {"to": "gran@example.com", "note": "Hi Gran"}, cookie=alice_tok)
+            self.assertEqual(status, 200)
+            self.assertEqual(sent["email"], "gran@example.com")
             self.make_request("POST", f"/api/wishlist/{item['id']}/purchase", cookie=bob_tok)
             conn = db.get_db_connection(TEST_DB)
             kinds = [r[0] for r in conn.execute("SELECT kind FROM notification_events ORDER BY id")]

@@ -25,6 +25,7 @@ import smtplib
 import ssl
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid, parseaddr
@@ -36,11 +37,15 @@ import database as db
 MAX_SEND_ATTEMPTS = 6
 SENT_RETENTION_DAYS = 7  # sent emails mention purchases; don't keep them around
 TEST_EMAIL_COOLDOWN_SECONDS = 60
+SHARE_EMAIL_LIMIT = 10            # wishlist emails a user can send...
+SHARE_EMAIL_WINDOW_SECONDS = 3600  # ...per rolling hour
+SHARE_NOTE_MAX_LENGTH = 1000
 
 _observed_site_url = ""
 _wake = threading.Event()
 _test_email_last_sent: Dict[int, float] = {}
 _test_email_lock = threading.Lock()
+_share_email_sends: Dict[int, deque] = {}
 
 
 # ==========================================
@@ -484,15 +489,16 @@ def _unsubscribe_url(token: str) -> str:
 
 
 def _enqueue(conn, recipient_id: Optional[int], to_address: str, subject: str,
-             text_body: str, html_body: str, unsubscribe_url: str = ""):
+             text_body: str, html_body: str, unsubscribe_url: str = "", reply_to: str = ""):
     now = _now().isoformat()
     conn.execute(
         """
         INSERT INTO email_outbox (recipient_id, to_address, subject, text_body, html_body,
-                                  unsubscribe_url, status, attempts, next_attempt_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+                                  unsubscribe_url, reply_to, status, attempts, next_attempt_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
         """,
-        (recipient_id, to_address, subject, text_body, html_body, unsubscribe_url or None, now, now)
+        (recipient_id, to_address, subject, text_body, html_body, unsubscribe_url or None,
+         reply_to or None, now, now)
     )
 
 
@@ -529,6 +535,55 @@ def queue_test_email(user_id: int, db_path: Optional[str] = None) -> str:
     return row["email"]
 
 
+def send_wishlist_email(sender_id: int, owner_id: int, to_address: str, note: str = "",
+                        db_path: Optional[str] = None) -> str:
+    """
+    Emails a wishlist to anyone (e.g. a grandparent outside the app). The caller must already have
+    checked that sender_id may manage owner_id's list. Purchase status is never included.
+    Returns the normalised recipient address.
+    """
+    if not is_enabled():
+        raise ValueError("Email isn't set up on this server yet. Ask the organiser to configure SMTP.")
+    to_address = db.normalize_email(to_address)
+    if not to_address:
+        raise ValueError("Enter the email address to send the wishlist to")
+    note = (note or "").strip()
+    if len(note) > SHARE_NOTE_MAX_LENGTH:
+        raise ValueError(f"Keep your message under {SHARE_NOTE_MAX_LENGTH} characters")
+
+    sender = db.get_user(sender_id, db_path)
+    data = db.get_wishlist_share_data(owner_id, db_path)
+    if not sender or not data:
+        raise ValueError("Wishlist not found")
+    if not data["items"]:
+        raise ValueError("Add some gift ideas before sending this wishlist")
+
+    with _test_email_lock:
+        now = time.monotonic()
+        sends = _share_email_sends.setdefault(sender_id, deque())
+        while sends and now - sends[0] > SHARE_EMAIL_WINDOW_SECONDS:
+            sends.popleft()
+        if len(sends) >= SHARE_EMAIL_LIMIT:
+            raise ValueError("You've sent a lot of wishlists in the last hour. Please try again later.")
+        sends.append(now)
+
+    conn = db.get_db_connection(db_path)
+    try:
+        with conn:
+            row = conn.execute("SELECT email FROM users WHERE id = ?", (sender_id,)).fetchone()
+            sender_email = (row["email"] if row else "") or ""
+            reply_to = formataddr((sender["display_name"], sender_email)) if sender_email else ""
+            subject, text_body, html_body = render_shared_wishlist(
+                sender["display_name"], data["name"], owner_id == sender_id,
+                data["items"], data["event"], note, bool(sender_email)
+            )
+            _enqueue(conn, None, to_address, subject, text_body, html_body, reply_to=reply_to)
+    finally:
+        conn.close()
+    wake_worker()
+    return to_address
+
+
 # ==========================================
 # Sending (SMTP outbox)
 # ==========================================
@@ -542,6 +597,8 @@ def build_message(row, cfg: Dict[str, Any]) -> EmailMessage:
     domain = parseaddr(cfg["from"])[1].rpartition("@")[2] or None
     msg["Message-ID"] = make_msgid(domain=domain)
     msg["Auto-Submitted"] = "auto-generated"
+    if "reply_to" in row.keys() and row["reply_to"]:
+        msg["Reply-To"] = row["reply_to"]
     if row["unsubscribe_url"]:
         msg["List-Unsubscribe"] = f"<{row['unsubscribe_url']}>"
         msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
@@ -710,7 +767,7 @@ def _button(label: str, href: str) -> str:
 
 
 def _layout(preheader: str, heading: str, body_html: str, event: Dict[str, Any],
-            site: str, unsubscribe_url: str, footer_reason: str) -> str:
+            site: str, unsubscribe_url: str, footer_reason: str, footer_html: Optional[str] = None) -> str:
     event_name = _e(event.get("event_name") or "Family Secret Santa")
     meta_bits = []
     if (event.get("budget_limit") or "").strip():
@@ -721,6 +778,8 @@ def _layout(preheader: str, heading: str, body_html: str, event: Dict[str, Any],
     manage = f'<a href="{_e(site)}/#account" style="color: {GREEN}; font-weight: 600;">My Account</a>' if site else "My Account"
     unsub = (f' &nbsp;·&nbsp; <a href="{_e(unsubscribe_url)}" style="color: {MUTED};">Unsubscribe from all emails</a>'
              if unsubscribe_url else "")
+    if footer_html is None:
+        footer_html = f"{_e(footer_reason)}<br>\n        Change what you get in {manage}{unsub}"
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -761,8 +820,7 @@ def _layout(preheader: str, heading: str, body_html: str, event: Dict[str, Any],
 
       <!-- footer -->
       <tr><td bgcolor="#ffffff" style="background-color: #ffffff; border-radius: 0 0 16px 16px; padding: 18px 28px; font-family: {FONT}; font-size: 12px; line-height: 18px; color: {MUTED}; text-align: center; border-top: 1px dashed #e2d7c3;">
-        {_e(footer_reason)}<br>
-        Change what you get in {manage}{unsub}
+        {footer_html}
       </td></tr>
 
       <tr><td align="center" style="font-family: {FONT}; font-size: 13px; color: #cfe8d6; padding-top: 14px;">
@@ -901,6 +959,59 @@ def render_test_email(recipient_name: str, event: Dict[str, Any], site: str, uns
         f"Unsubscribe from all emails: {unsubscribe_url}" if unsubscribe_url else "",
     ]).rstrip()
     return subject, text, html_out
+
+
+def render_shared_wishlist(sender_name: str, owner_name: str, is_own: bool, items: List[Dict[str, Any]],
+                           event: Dict[str, Any], note: str, can_reply: bool) -> Tuple[str, str, str]:
+    """A wishlist emailed to someone outside the app. Items carry no purchase fields at all."""
+    heading = f"{sender_name} has sent you this wishlist"
+    whose = "their" if is_own else _possessive(owner_name)
+    subject = f"🎁 {sender_name} has sent you {whose} wishlist"
+    list_title = f"{_possessive(owner_name)} wishlist"
+    count = len(items)
+
+    note_html = ""
+    if note:
+        note_html = f"""
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin: 0 0 18px;">
+        <tr><td bgcolor="#ffffff" style="background-color: #ffffff; border-left: 5px solid {RED}; border-radius: 8px; padding: 12px 16px; font-family: {FONT}; font-size: 15px; line-height: 22px; color: {INK};">
+          <div style="font-size: 13px; font-weight: 700; color: {MUTED}; margin-bottom: 4px;">💌 A note from {_e(sender_name)}</div>
+          {"<br>".join(_e(line) for line in note.splitlines())}
+        </td></tr>
+      </table>"""
+
+    top = [i for i in items if i.get("priority") == 2]
+    rest = [i for i in items if i.get("priority") != 2]
+    sections = [("⭐ Top picks", top, GOLD), ("🎄 Also on the list", rest, GREEN)] if top and rest else [("", items, GOLD)]
+    list_html = []
+    for label, section_items, accent in sections:
+        if label:
+            list_html.append(f'<div style="font-size: 14px; font-weight: 700; color: {MUTED}; text-transform: uppercase; letter-spacing: 1px; margin: 14px 0 8px;">{_e(label)}</div>')
+        list_html.extend(_item_html(item, "", accent) for item in section_items)
+
+    link_hint = " Tap an underlined title to open its shop link." if any(_safe_link(i.get("url", "")) for i in items) else ""
+    body_html = f"""
+      <p style="margin: 0 0 16px;">{_e(sender_name)} thought you'd like to see {"their" if is_own else _e(_possessive(owner_name))}
+      Christmas wishlist: <strong>{count} gift idea{"s" if count != 1 else ""}</strong>.{link_hint}</p>
+      {note_html}
+      <h2 style="margin: 8px 0 6px; font-family: Georgia, 'Times New Roman', serif; font-size: 19px; color: {GREEN};">
+        🎁 {_e(list_title)}
+      </h2>
+      {"".join(list_html)}"""
+
+    reply_line = (f"Just reply to this email to get in touch with {sender_name}." if can_reply
+                  else f"Replies to this email go to the Secret Santa mailbox, not to {sender_name}.")
+    footer_html = (f"{_e(sender_name)} sent you this from their family Secret Santa.<br>\n"
+                   f"        {_e(reply_line)} You won't get any more emails unless someone sends you one.")
+    html_out = _layout(f"{count} gift idea{'s' if count != 1 else ''} from {list_title}", heading,
+                       body_html, event, "", "", "", footer_html=footer_html)
+
+    text_lines = [heading, ""]
+    if note:
+        text_lines += [f"A note from {sender_name}:", note, ""]
+    text_lines += [db.format_wishlist_text(owner_name, items, event), "", "—",
+                   f"{sender_name} sent you this from their family Secret Santa. {reply_line}"]
+    return subject, "\n".join(text_lines), html_out
 
 
 def render_unsubscribe_page(state: str, name: str = "", token: str = "") -> str:

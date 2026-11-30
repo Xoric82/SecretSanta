@@ -23,6 +23,7 @@ A self-hosted Secret Santa web app for one family, running on a Proxmox homelab 
 | Follow other users' lists; email when an item is added or bought | ✅ Done | [notifications.py](notifications.py) (§6) |
 | Auto-follow your gift recipient's list when you consent | ✅ Done | At draw time, and when consent is turned on after the draw |
 | Festive HTML emails | ✅ Done | Table-based, inline-styled HTML plus a plain-text alternative |
+| Email your wishlist to anyone, saying who sent it | ✅ Done | **Share** dialog → *Email this list* (§6) |
 
 Additional features that were already built: a family registration passcode (`REGISTRATION_PASSPHRASE` in `.env`), event settings (name, budget, reveal date, rules note), a draw reset, a Dockerfile and compose file, a systemd unit, and a Caddyfile.
 
@@ -134,6 +135,7 @@ Columns and tables in **bold** were added after the first release (children, the
 | `GET /api/subscriptions`, `PUT` / `DELETE /api/subscriptions/<user_id>` | signed in | List, follow and unfollow wishlists (your own follows only) |
 | `GET` / `POST /api/email/unsubscribe?token=…` | anyone with the token | Unsubscribe link: GET shows a confirmation page, POST (including one-click) unsubscribes |
 | `GET /api/wishlist/<id>/export` | owner or parent | Plain-text version of the list for chat or email: `{text, item_count, filename}`. It never includes purchase status. |
+| `POST /api/wishlist/<id>/email` | owner or parent | `{to, note?}`. Emails the list to any address as a festive "[name] has sent you this wishlist" email. Reply-To is the sender's saved email. Limited to 10 per user per hour. |
 | `POST /api/event/update` | organiser | Accepts `avoid_household` |
 
 ---
@@ -160,6 +162,7 @@ The tests run 50 draws with mixed households and assert that the rules hold ever
 - **Lockout:** 5 failed sign-ins lock an account for 30 minutes. Each attempt is reserved inside a `BEGIN IMMEDIATE` transaction *before* the password is checked, so concurrent guesses can't go beyond the limit (a test fires 20 at once). The organiser can unlock an account early. Unknown usernames still pay the hashing cost, so response timing doesn't reveal which usernames exist.
 - **Organiser password reset:** generates a 12-character temporary password from an unambiguous character set, shown to the organiser once. It also clears any lock and signs the user out everywhere. Until they choose a new password, that user's session can only reach `/api/me`, `/api/logout` and `/api/account/password`. Every other endpoint returns `403 password_change_required`, and the UI shows only the change-password screen.
 - **Wishlist text export:** `get_wishlist_export()` reads only `wishlist_items`, `users.display_name` and `event_settings`. It never touches the `purchases` table, and the text formatter has no purchase input at all. A test exports a list, marks items as bought, exports again, and asserts the two texts are identical. Export is limited to the list's owner or managing parent.
+- **Wishlist emails to outsiders:** built from the same purchase-free loader (`get_wishlist_share_data()`), so they can't show what's been bought either. They have no unsubscribe link or site links (the recipient has no account), are rate-limited per sender, and the address is validated so it can't inject extra headers.
 - **Email notifications.** These are designed so they can never spoil a surprise:
   - **Who is emailed:** when an item is added or marked as bought, a notification is created for each follower of that list who has consented and has an email address. The list's owner and the person who made the change are excluded in SQL, and again when the email is assembled. That second check means even a hand-crafted event addressed to the owner is dropped (there's a test for it).
   - **Following is private.** No endpoint lists who follows a given user. This matters because draw-based auto-follows would otherwise reveal who someone's Secret Santa is.
@@ -209,7 +212,7 @@ The tests run 50 draws with mixed households and assert that the rules hold ever
 python3 server.py              # http://localhost:8082
 python3 test_database.py       # 12 tests: auth, privacy, draw, children, households, migration, lockout, resets, export
 python3 test_server.py         # 8 tests: end-to-end API, children, passcode, cookie flags, lockout, forced change, export, notifications
-python3 test_notifications.py  # 15 tests: who gets emailed, batching and undo, escaping, auto-follow, settings, SMTP retries
+python3 test_notifications.py  # 18 tests: who gets emailed, batching and undo, escaping, auto-follow, settings, SMTP retries, emailing a list
 ```
 
 The new UI views were also checked in headless Chrome against a seeded database: the Children page, the parent and outsider views of a child's list, Family Lists, the organiser roster, and the post-draw dashboard and Children page.
